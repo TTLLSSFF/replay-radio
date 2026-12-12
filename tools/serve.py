@@ -1102,6 +1102,11 @@ STATIONLESS_OK = (
     "/api/clip/cover", "/api/clip/cover/preview",
     "/api/clip/cover/choose",  # 本地封面预览/确认，与主播无关
     "/api/page/alive", "/api/page/bye", "/api/page/stay",
+    # 扫码登录：首屏还没有主播时，「扫码登录 → 从关注列表添加」是加主播的主路。
+    # 这三个以前没放行，空态下整个登录链路被闸门挡掉 —— 前端拿到的是 {empty:true}，
+    # 既没有 error 也没有 url/qrcode_key，于是用 undefined 画出一张扫不出来的假二维码，
+    # 界面一直停在「等待扫码…」。用户名下没有主播时也照样要能登录。
+    "/api/login/qrcode", "/api/login/poll", "/api/logout",
     "/api/protocol/register", "/api/protocol/unregister",
     "/api/following/live",     # 只依赖登录态，与有没有注册主播无关
     "/api/feedback", "/api/feedback/conf",   # 反馈是本机功能，与主播无关
@@ -1224,7 +1229,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.62"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.63"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -10383,14 +10388,25 @@ def api_room_chat_stop(room):
 
 
 def api_login_qrcode():
-    """申请扫码登录二维码。二维码内容就是 B 站的登录 URL，用 B 站 App 扫。"""
+    """申请扫码登录二维码。二维码内容就是 B 站的登录 URL，用 B 站 App 扫。
+
+    ⚠️ 超时压到 8 秒：前端等 12 秒（getJSONTimeout），这里沿用默认 25 秒的话，
+       慢的时候前端先超时、只看到「timeout」，服务端真正的失败原因（412 / 连不上）
+       传不回来。宁可让服务端早点带着原因报错。
+    ⚠️ data 里没有 url / qrcode_key 一律当失败：把空值交给前端，那边会用 undefined
+       画出一张扫不出来的二维码，还一直显示「等待扫码」——比直接报错更难查。
+    """
     try:
-        d = bili_get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate")
+        d = bili_get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+                     timeout=8)
     except Exception as e:
         return 502, {"error": "申请二维码失败：%s" % e}
     if d.get("code") != 0:
-        return 502, {"error": "B 站返回 %s" % d.get("message")}
+        return 502, {"error": "B 站返回 %s（code %s）"
+                              % (d.get("message") or "未知错误", d.get("code"))}
     dd = d.get("data") or {}
+    if not dd.get("url") or not dd.get("qrcode_key"):
+        return 502, {"error": "B 站没有返回二维码内容（data 为空）"}
     return 200, {"url": dd.get("url"), "key": dd.get("qrcode_key")}
 
 

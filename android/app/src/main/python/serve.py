@@ -1101,7 +1101,10 @@ STATIONLESS_OK = (
     "/api/update/check", "/api/update/status", "/api/update/download", "/api/update/apply",
     "/api/clip/cover", "/api/clip/cover/preview",
     "/api/clip/cover/choose",  # 本地封面预览/确认，与主播无关
-    "/api/page/alive", "/api/page/bye",
+    "/api/page/alive", "/api/page/bye", "/api/page/stay",
+    # 扫码登录：空态（还没有主播）时「扫码登录 → 从关注列表添加」是主路，
+    # 这三个被闸门挡住的话前端会拿到 {empty:true}，用 undefined 画一张扫不出来的假码。
+    "/api/login/qrcode", "/api/login/poll", "/api/logout",
     "/api/protocol/register", "/api/protocol/unregister",
     "/api/following/live",     # 只依赖登录态，与有没有注册主播无关
     "/api/feedback", "/api/feedback/conf",   # 反馈是本机功能，与主播无关
@@ -2882,6 +2885,8 @@ def _rc_settings(st):
         "auto": flag("auto", True),
         # 后台应用图标（系统托盘）。关掉只是不显示图标，**不影响录制**
         "tray": flag("tray", True),
+        # 后台常驻：彻底关掉「关掉网页就退出」（与桌面版同名同义，settings.stay 落盘）
+        "stay": flag("stay", False),
         "danmaku": flag("danmaku", True),          # 保存弹幕（XML 侧车文件）
         "mode": mode,                              # standard / raw
         "repairMissing": flag("repairMissing", True),
@@ -9371,14 +9376,22 @@ def api_room_chat_stop(room):
 
 
 def api_login_qrcode():
-    """申请扫码登录二维码。二维码内容就是 B 站的登录 URL，用 B 站 App 扫。"""
+    """申请扫码登录二维码。二维码内容就是 B 站的登录 URL，用 B 站 App 扫。
+
+    超时压到 8 秒（前端等 12 秒）；data 里没有 url / qrcode_key 一律当失败 ——
+    把空值交给前端会用 undefined 画出一张扫不出来的假码。
+    """
     try:
-        d = bili_get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate")
+        d = bili_get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+                     timeout=8)
     except Exception as e:
         return 502, {"error": "申请二维码失败：%s" % e}
     if d.get("code") != 0:
-        return 502, {"error": "B 站返回 %s" % d.get("message")}
+        return 502, {"error": "B 站返回 %s（code %s）"
+                              % (d.get("message") or "未知错误", d.get("code"))}
     dd = d.get("data") or {}
+    if not dd.get("url") or not dd.get("qrcode_key"):
+        return 502, {"error": "B 站没有返回二维码内容（data 为空）"}
     return 200, {"url": dd.get("url"), "key": dd.get("qrcode_key")}
 
 
@@ -10298,6 +10311,44 @@ SEG_EXIT_GRACE = 0.0
 SEG_EXIT_DEADLINE = [0.0]        # 宽限期的截止时刻；0 = 没在等
 
 
+# ---- 常驻开关：彻底禁用「关页面即退出」（与 desktop 的 tools/serve.py 同义） ----
+#   · 设置页「关页面后留在后台」→ data/recorder.json 的 settings.stay（落盘）
+#   · 环境变量 REPLAYRADIO_STAY=1 / 命令行 --stay → 本次运行强制常驻
+# 打开后 page/bye 与心跳兜底都不再排退出；要停服务只剩 /api/quit。
+STAY_FORCED = [False]            # 环境变量 / --stay
+STAY_SETTING = [False]           # 设置里的值（启动读一次，保存时同步）
+
+
+def stay_on():
+    """现在是否处于「不因页面关闭而退出」的状态。"""
+    return bool(STAY_FORCED[0] or STAY_SETTING[0] or ANDROID)
+
+
+def stay_load():
+    """启动时把落盘的开关读进内存；读失败按「关」处理，不影响启动。"""
+    try:
+        STAY_SETTING[0] = bool(_rc_settings(_rc_doc().get("settings")).get("stay"))
+    except Exception:
+        STAY_SETTING[0] = False
+    return STAY_SETTING[0]
+
+
+def stay_apply(on):
+    """写开关：落盘 + 立刻生效。打开时顺手作废已经排上的退出定时器。"""
+    on = bool(on)
+    doc = _rc_doc()
+    doc["settings"]["stay"] = on
+    _rc_save(doc)
+    STAY_SETTING[0] = on
+    if on:
+        _cancel_exit()
+        SEG_EXIT_DEADLINE[0] = 0.0
+        if RC_EXITING[0]:
+            RC_EXITING[0] = 0.0
+            _rc_log("常驻开关已打开，继续在后台按房间检测开播", lv="ok")
+    return on
+
+
 def _seg_busy():
     return bool(SEG_JOB.get("running")) or bool(SEG_JOB.get("queue"))
 
@@ -10312,7 +10363,14 @@ def _exit_now():
           页面关掉期间也不会再开新录制（见 _rc_tick 里的 RC_EXITING 判断），
           所以当前这一段结束就是退出点。
     /api/quit 与托盘的「停止录制并退出」走 rc_quit_async：先正常收尾再关服务。
+
+    ⚠️ 常驻开关打开时这里一律不动手 —— 包括「排上定时器之后才把开关打开」的情况。
     """
+    if stay_on():
+        if RC_EXITING[0]:
+            RC_EXITING[0] = 0.0
+            _rc_log("常驻开关已打开，继续按房间检测开播", lv="ok")
+        return
     if _seg_busy():
         now = time.time()
         if not SEG_EXIT_DEADLINE[0]:
@@ -10430,14 +10488,34 @@ def page_bye(cid):
     with PAGE_LOCK:
         PAGES.pop(cid, None)
         empty = not PAGES and PAGES_SEEN[0]
-    if empty:
+    if empty and not stay_on():
         _schedule_exit(PAGE_GRACE)
-    return 200, {"ok": True}
+    return 200, {"ok": True, "stay": stay_on()}
+
+
+def page_stay_state():
+    """GET /api/page/stay —— 开关现状（设置页进入时读一次）。"""
+    return 200, {"ok": True, "stay": stay_on(),
+                 "setting": bool(STAY_SETTING[0]),
+                 "forced": bool(STAY_FORCED[0]), "android": bool(ANDROID)}
+
+
+def api_page_stay(obj):
+    """POST /api/page/stay {stay} —— 彻底禁用 / 恢复「关页面即退出」。"""
+    try:
+        on = stay_apply(_rc_bool(obj.get("stay")))
+    except OSError as e:
+        return 500, {"error": "写入 recorder.json 失败：%s" % e}
+    return 200, {"ok": True, "stay": on, "forced": bool(STAY_FORCED[0]),
+                 "note": ("已关掉「关页面即退出」：关掉网页也会留在后台。"
+                          if on else "已恢复：网页全部关闭后后台进程自动退出。")}
 
 
 def _page_watchdog():
     while True:
         time.sleep(10)
+        if stay_on():
+            continue                      # 常驻开关打开：心跳过期也不退出
         now = time.time()
         with PAGE_LOCK:
             if not PAGES_SEEN[0]:
@@ -11208,6 +11286,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_protocol_status())
         if parsed.path == "/api/page/alive":
             return self._json(*page_alive(q.get("cid", [""])[0] or "anon"))
+        if parsed.path == "/api/page/stay":
+            return self._json(*page_stay_state())
         if parsed.path == "/api/live/wheel":
             return self._json(*api_live_wheel_status())
         if parsed.path == "/api/live/brief":
@@ -11354,6 +11434,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_series_refresh(obj))
         if parsed.path == "/api/page/bye":
             return self._json(*page_bye(str(obj.get("cid") or "anon")))
+        if parsed.path == "/api/page/stay":
+            return self._json(*api_page_stay(obj))
         if parsed.path == "/api/protocol/register":
             return self._json(*protocol_register())
         if parsed.path == "/api/protocol/unregister":
@@ -12476,7 +12558,15 @@ def main():
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     ap.add_argument("--stop", action="store_true", help="停止正在运行的实例后退出")
+    ap.add_argument("--stay", action="store_true",
+                    help="关掉网页也不退出，后台常驻（等同于设置页「关页面后留在后台」）")
     args = ap.parse_args(argv)
+
+    # 常驻来源：环境变量或 --stay（本次运行）。设置文件里的值随后读。
+    STAY_FORCED[0] = bool(args.stay) or str(
+        os.environ.get("REPLAYRADIO_STAY") or "").strip().lower() in (
+            "1", "true", "yes", "on", "always")
+    stay_load()
 
     url = "http://%s:%d/" % (args.bind, args.port)
 
@@ -12539,8 +12629,14 @@ def main():
     series_kick()
     # 录播姬：启动即开始按房间检测开播（auto 开着时不需要手动点「开始监控」）
     recorder_kick()
-    print("  退出时机：网页全部关闭后自动退出（正在录制时会先等文件写盘；"
-          "另有 %d 分钟无心跳兜底）" % int(PAGE_IDLE // 60))
+    if stay_on():
+        why = ("--stay" if args.stay else
+               ("REPLAYRADIO_STAY" if STAY_FORCED[0] else "设置页「关页面后留在后台」"))
+        print("  退出时机：后台常驻 —— 关掉网页也不退出（%s），要停服务请用网页右下角"
+              "「停止本地服务」" % why)
+    else:
+        print("  退出时机：网页全部关闭后自动退出（正在录制时会先等文件写盘；"
+              "另有 %d 分钟无心跳兜底）" % int(PAGE_IDLE // 60))
 
     try:
         srv.serve_forever()

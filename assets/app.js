@@ -6478,6 +6478,13 @@
 
     getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
       if (d.error) { el.loginStatus.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
+      /* 没有 url/key 就绝不能继续画：qrcode 库会把 undefined 编成一张能显示、
+         却什么都扫不出来的码，界面还一直「等待扫码…」—— 比直接报错更难发现。
+         （服务端被空态闸门挡掉时正是这个形状：{ok:true, empty:true}。） */
+      if (!d.url || !d.key) {
+        el.loginStatus.textContent = '获取二维码失败：服务端没有返回二维码内容（再点一次可以重试）';
+        return;
+      }
       el.loginQr.innerHTML = '';
       try {
         new QRCode(el.loginQr, {
@@ -9237,6 +9244,11 @@
       }
       getJSONTimeout('/api/login/qrcode', 12000).then(function (d) {
         if (d.error) { status.textContent = '获取二维码失败：' + d.error + '（再点一次可以重试）'; return; }
+        // 同上：没有 url/key 就是失败，别拿 undefined 画一张扫不出来的假码。
+        if (!d.url || !d.key) {
+          status.textContent = '获取二维码失败：服务端没有返回二维码内容（再点一次可以重试）';
+          return;
+        }
         try {
           new QRCode(qr, {text: d.url, width: 152, height: 152,
             colorDark: '#000000', colorLight: '#ffffff',
