@@ -703,6 +703,84 @@
     if (box) box.checked = isLightTheme();
   }
 
+  /* ---------------------------------------------------------- 关页面后留在后台
+     彻底禁用服务端的「关掉网页就退出」（设置页「后台运行」卡里那颗开关）。
+
+     ⚠️ 值存**服务端** `data/recorder.json` 的 settings.stay，不是 localStorage ——
+        关掉网页之后就没有页面了，这个开关是服务端在关页面那一刻要读的，
+        存在浏览器里等于没存（换个浏览器/清缓存就失效）。接口是 /api/page/stay：
+        GET 读现状（含 forced：被 REPLAYRADIO_STAY / --stay 固定时为只读），
+        POST {stay} 落盘并立刻作废已经排上的退出定时器。 */
+  var stayUIOn = false;          // 服务端当前的开关状态（以接口为准，不用本地缓存）
+
+  /* 托盘开关下面那段说明要把「关页面即退」算进去，否则开关打开后会自相矛盾。 */
+  function trayNoteText(on) {
+    var tail = stayUIOn
+      ? '「关页面后留在后台」已打开，所以网页关掉也不会退出；要停服务请用托盘菜单'
+        + '或网页右下角的「停止本地服务」。'
+      : '网页全部关闭且没有录制任务时后台进程会自动退出；如果还有录制在写盘，'
+        + '进程会留在后台，把当前文件完整写完再安全退出。';
+    return (on ? '图标已显示在系统托盘。关闭图标不会影响录制；'
+               : '图标已隐藏（不影响录制）。') + tail;
+  }
+
+  function stayApplyUI(on, forced) {
+    stayUIOn = !!on;
+    var cb = document.getElementById('set-stay');
+    if (cb) {
+      cb.checked = !!on;
+      cb.disabled = !!forced;      // 环境变量 / --stay 固定打开时，页面上关不掉
+    }
+    var note = document.getElementById('set-stay-note');
+    if (note) {
+      note.textContent = forced
+        ? '已由启动参数（REPLAYRADIO_STAY / --stay）固定为常驻，这里的开关只读。'
+        : (on
+          ? '已关掉「关页面即退出」：关掉网页后服务仍在后台跑，录制和自动分段不受影响。'
+            + '要停服务请用托盘菜单或网页右下角的「停止本地服务」。'
+          : '现在保持原行为：网页全部关闭后服务自动退出（还有录制在写盘时会先写完）。');
+    }
+    var tn = document.getElementById('set-tray-note');
+    var tb = document.getElementById('set-tray');
+    if (tn && tb) tn.textContent = trayNoteText(!!tb.checked);
+  }
+
+  function stayLoad() {
+    fetch('/api/page/stay').then(function (r) { return r.json(); })
+      .then(function (d) { if (d && !d.error) stayApplyUI(d.stay, d.forced); })
+      .catch(function () { /* 读不到就保持原样，不影响其它设置 */ });
+  }
+
+  function bindStay() {
+    var cb = document.getElementById('set-stay');
+    if (!cb || cb.getAttribute('data-bound') === '1') return;
+    cb.setAttribute('data-bound', '1');
+    cb.addEventListener('change', function () {
+      var want = !!cb.checked;
+      cb.disabled = true;
+      fetch('/api/page/stay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stay: want })
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (!d || d.error) {
+          cb.disabled = false;
+          cb.checked = !want;      // 没存成功就把开关拨回去，别让界面说谎
+          if (typeof pvToast === 'function') {
+            pvToast('设置失败：' + ((d && d.error) || '未知错误'));
+          }
+          return;
+        }
+        stayApplyUI(d.stay, d.forced);
+        if (typeof pvToast === 'function') pvToast(d.note || '设置已保存');
+      }).catch(function (e) {
+        cb.disabled = false;
+        cb.checked = !want;
+        if (typeof pvToast === 'function') pvToast('设置失败：' + e);
+      });
+    });
+  }
+
   /* 「启动时打开的板块」：选项就是顶栏那排标签（VIEWS），文案直接取标签文字 ——
      以后增删板块不用再维护第二份名单。值存 localStorage 的 xl_default_view，
      启动时 setView 的后备值就是它（见 boot 末尾那行）。 */
@@ -4685,6 +4763,8 @@
   function renderSettings() {
     bindSettings();
     bindCdnFix();               // 线路修复开关（幂等）
+    bindStay();                 // 关页面后留在后台（幂等）
+    stayLoad();                 // 每次进设置页都从服务端对一次（换浏览器/被启动参数固定时以它为准）
     syncDefaultViewUI();        // 幂等：已经填过就直接返回（见 syncDefaultViewUI 里的守卫）
     syncLampModeUI();
     syncFeedbackUI();
@@ -7079,12 +7159,7 @@
     var b = rcQ('set-tray');
     if (b && b.checked !== on) b.checked = on;
     var note = rcQ('set-tray-note');
-    if (note) {
-      note.textContent = on
-        ? '图标已显示在系统托盘。关闭图标不会影响录制；网页全部关闭且没有录制任务时后台进程会自动退出。'
-        : '图标已隐藏（不影响录制）。网页全部关闭且没有录制任务时后台进程会自动退出；'
-          + '如果还有录制在写盘，进程会留在后台，把当前文件完整写完再安全退出。';
-    }
+    if (note) note.textContent = trayNoteText(on);
     var tn = rcQ('rc-tray-note');
     var tray = (rcState.data && rcState.data.tray) || {};
     if (tn && tray.failed) {
@@ -10876,6 +10951,7 @@
     bindDDLive();                // 直播数据：日历翻月 + 点日期看场次
     bindDDSub();                 // DD 内部三个子页面
     bindUpdate();                // 更新：启动静默检查 + 手动按钮 + 提示偏好
+    stayLoad();                  // 「关页面后留在后台」的现状：托盘说明要按它改写（见 trayNoteText）
     bindBoard();                 // 弹幕板：检测 / 尝试启动本机 Danmist
     fetchStations().then(function (list) {
       var picked = false;
