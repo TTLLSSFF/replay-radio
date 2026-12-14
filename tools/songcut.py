@@ -62,6 +62,14 @@ FALLBACK_BOX = {"x0": 0.0, "y0": 0.006, "x1": 0.58, "y1": 0.064, "blanks": [],
 COOKIE = {"v": ""}          # 由 serve.py 注入登录态（720P 需要），空串照样能跑 360P
 
 
+class NoTitleBar(RuntimeError):
+    """画面里找不到「正在播放」那一行字。
+
+    单独一个类型是为了让上层（song_engines）只对这一种失败做**回退**：
+    网络失败、ffmpeg 抽帧失败都要原样报错，不能拿插件去掩盖。
+    """
+
+
 def _hdr():
     """ffmpeg 拉流用的请求头。带 Cookie 才能拿 720P（只有 UA/Referer 时给 360P）。"""
     h = "Referer: https://www.bilibili.com\r\nUser-Agent: %s\r\n" % UA
@@ -179,6 +187,19 @@ def _same_line(a, b):
     return difflib.SequenceMatcher(None, a["t"], b["t"]).ratio() >= 0.75
 
 
+def _min_sim(texts):
+    """跨时刻的**最小**两两相似度。
+
+    歌名条换歌时是换成另一首（相似度≈0），而水印/日期/台标只有 OCR 抖动
+    （实测 0.76~1.00）。所以「最小相似度很低」= 这块文字真的换过内容。
+    """
+    import difflib
+    if len(texts) < 2:
+        return 0.0
+    return min(difflib.SequenceMatcher(None, a, b).ratio()
+               for i, a in enumerate(texts) for b in texts[i + 1:])
+
+
 def _slots(spots):
     """spots = [[line, ...], ...]（每组相隔几秒）→ 槽位列表。
 
@@ -227,6 +248,7 @@ def _slots(spots):
                     "uniq": len(set(reps)), "texts": reps,
                     "h": m["y1"] - m["y0"], "w": m["x1"] - m["x0"],
                     "score": float(np.mean(m["scores"])) if m["scores"] else 0.0,
+                    "minsim": _min_sim(reps),
                     "timelike": bool(_TIME_LIKE.match(reps[0] if reps else ""))})
     return out
 
@@ -249,7 +271,8 @@ def _probe_frame(ff, url, out, t):
 def probe_title_box(ff, url, dur, workdir):
     """用 3 组 × 2 帧的整帧 OCR，找出「歌名条」的位置。
 
-    返回归一化框（含 blanks：要抹掉的计时器列）；找不出来返回 None，调用方用 FALLBACK_BOX。
+    返回归一化框（含 blanks：要抹掉的计时器列）；找不出来返回 None —— 调用方据此**报错**，
+    不再退回固定区域（没有歌名条还硬读，只会产出水印/聊天当歌名）。
     成本：6 次 seek（720P 约 1~10 秒/次，视频镜像快慢差别很大），结果按 (cid, 时长) 缓存。
     """
     if not dur or dur < 120:
@@ -273,20 +296,24 @@ def probe_title_box(ff, url, dur, workdir):
         return None
     lines = []
     for grp in spots:
-        one = None
+        got = []
         for p in grp:
             r = _norm_ocr(p)          # None = 没有 RapidOCR
             if r is None:
                 return None
             if r:
-                one = r
-                break
-        # ⚠️ 每个 spot 只留一帧代表：_slots 要的是「spot → 帧 → 行」三层结构，
-        #    直接塞「行列表」会退化成一层，取 slots 时把 dict 当 list 迭代。
-        lines.append([one or []])
+                got.append(r)
+        # ⚠️ 每组的**两帧都要喂进去**：_slots 里那条「组内两帧同一处文字不变」
+        #    （`_same_line`）才是「标题 vs 聊天/歌词」的分水岭。以前这里只留第一帧有内容的，
+        #    等于把判据整个丢掉 —— 实测把手机聊天面板里的一行当成歌名条，
+        #    14 段的「歌名」全是用户名与弹幕，整场白跑 13 分钟。
+        lines.append(got if got else [[]])
     cand = [c for c in _slots(lines)
             if c["spots"] >= 2 and c["uniq"] >= 2 and not c["timelike"]
-            and c["h"] <= 0.10 and c["w"] >= 0.04]
+            and c["h"] <= 0.10 and c["w"] >= 0.04
+            # 跨时刻的「最小相似度」必须低：水印/日期只在抖动（≥0.76），
+            # 歌名换歌是真的换（≈0）。少了这条，没有歌名条的场次会去读左上角水印。
+            and c["minsim"] <= 0.60]
     if not cand:
         return None
 
@@ -841,7 +868,113 @@ def audio_check(songs, levels, step):
             s["conf"] = 0.35
 
 
-def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
+def audio_profile(pcm_path, hop=1.0):
+    """逐 hop 秒的 (rms, 低频占比)：bass = 40~200Hz 能量 / 全带能量。
+
+    为什么需要比 `audio_levels` 更细：切点校验要看「切点前 8 秒 vs 后 8 秒」，
+    step=5 秒的窗太粗，一个窗就把边界跨过去了。
+    PCM 是抽帧时顺带产出的（一次解码两用），所以这步**不需要额外下载**；
+    2 小时场次 7200 窗，实测整片计算 1~2 秒。
+    """
+    if not pcm_path or not os.path.exists(pcm_path):
+        return None
+    SR = 8000
+    win = int(SR * hop)
+    if win <= 0:
+        return None
+    freq = np.fft.rfftfreq(win, 1.0 / SR)
+    bmask = (freq >= 40) & (freq <= 200)
+    hann = np.hanning(win)
+    rms, bass = [], []
+    try:
+        with open(pcm_path, "rb") as f:
+            while True:
+                chunk = f.read(win * 2 * 600)        # 600 窗一块：控住峰值内存
+                if len(chunk) < win * 2:
+                    break
+                a = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+                n = len(a) // win
+                a = a[:n * win].reshape(n, win)
+                rms.extend(np.sqrt((a * a).mean(axis=1)).tolist())
+                spec = np.abs(np.fft.rfft(a * hann, axis=1)) ** 2
+                bass.extend((spec[:, bmask].sum(axis=1) / (spec.sum(axis=1) + 1e-9)).tolist())
+    except OSError:
+        return None
+    if not rms:
+        return None
+    return {"hop": hop,
+            "rms": np.asarray(rms, dtype=np.float32),
+            "bass": np.asarray(bass, dtype=np.float32)}
+
+
+def audio_cut_check(songs, prof, span=8.0, merge_short=120.0):
+    """用音频给「画面判出来的切点」投一次票。
+
+    画面切点有两种来源：真的换歌，或**歌名条被横幅/通知遮住**（祈心那场的
+    「企鹅Moe活动通知群」就是这么顶掉『歌名:雨爱』的）。区别在音频：
+    真换歌通常伴随停顿/能量落差，遮挡只是文字变了。
+
+    但**不按「音频平就合并」一刀切**：连续混音里两首歌可以没有停顿，
+    而歌名不同就是铁证。所以只在「两边有一边没读到名字 + 有一边是 <120 秒的碎片」
+    时合并，其余只标记 `cutAudio='flat'`（低置信），让人自己看。
+    """
+    stats = {"checked": 0, "flat": 0, "merged": 0}
+    if not prof or len(songs) < 2:
+        return stats
+    hop = prof["hop"]
+    rms, bass = prof["rms"], prof["bass"]
+    n = len(rms)
+    out = []
+    for i, s in enumerate(songs):
+        if s is None:
+            continue
+        s.pop("cutAudio", None)
+        if i + 1 >= len(songs):
+            out.append(s)
+            continue
+        nxt = songs[i + 1]
+        # 只校验**真正相邻**的切点（前后段相接或间隔很短）：段尾与下一段之间隔着
+        # 大段空白时，那是「歌停了/开始聊天」，音频当然没有突变，拿它投票只会误报。
+        if float(nxt["t0"]) - float(s["t1"]) > 25.0:
+            out.append(s)
+            continue
+        t = float(s["t1"])
+        a0 = max(0, int((t - span) / hop))
+        a1 = max(a0 + 1, int(t / hop))
+        b0 = a1
+        b1 = min(n, int((t + span) / hop))
+        if b1 <= b0 or a1 > n:
+            out.append(s)
+            continue
+        mb = float(rms[a0:a1].mean()) if a1 > a0 else 0.0
+        ma = float(rms[b0:b1].mean()) if b1 > b0 else 0.0
+        ratio = (ma / mb) if mb > 0.002 else 1.0
+        d_bass = abs(float(bass[b0:b1].mean()) - float(bass[a0:a1].mean()))
+        stats["checked"] += 1
+        if not (0.75 <= ratio <= 1.33 and d_bass < 0.04):
+            out.append(s)
+            continue
+        stats["flat"] += 1
+        s["cutAudio"] = "flat"
+        # 不改段数，只降置信：和 audio_check 的「可能不是歌」同一套表达，
+        # 由人决定要不要删；「音频平就合并」会误伤连续混音里的真换歌。
+        s["conf"] = round(min(float(s.get("conf") or 0.6), 0.6), 2)
+        short = min(float(s["t1"]) - float(s["t0"]), float(nxt["t1"]) - float(nxt["t0"]))
+        if (not s.get("name") or not nxt.get("name")) and short < merge_short:
+            s = dict(s)
+            s["t1"] = nxt["t1"]
+            s["name"] = s.get("name") or nxt.get("name") or ""
+            s["cutAudio"] = "merged"
+            s["conf"] = round(max(float(s.get("conf") or 0.0), float(nxt.get("conf") or 0.0)), 2)
+            stats["merged"] += 1
+            # 跳过被吞掉的那一段
+            songs[i + 1] = None
+        out.append(s)
+    songs[:] = [x for x in out if x]
+    return stats
+
+
+def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70, prof=None):
     """音频维度的**补充切分**：一段里出现「长时间无声」= 两首之间真的断开了。
 
     这是音频唯一能给分段带来的硬证据（其余音频信息读不出歌名，不做承诺）。
@@ -879,7 +1012,20 @@ def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
                 mid_t = (a + i - run / 2.0) * step
                 cuts.append(mid_t)
             run = 0
-        keep = [t0] + [c for c in cuts if mid_piece <= c - t0 and t1 - c >= mid_piece] + [t1]
+        if prof is not None and cuts:
+            # 低频守卫：真正的「歌停了」会连低频一起消失；单纯的「歌声渐弱/轻声段」
+            # 低频还在（人声基频 80~200Hz 正好落在这带），不该切。
+            hop = prof["hop"]
+            bb = prof["bass"][int(t0 / hop):int(t1 / hop)]
+            base = float(np.median(bb)) if bb.size else 0.0
+            if base > 0.02:
+                cuts = [c for c in cuts
+                        if float(prof["bass"][max(0, int((c - 2) / hop)):
+                                             max(1, int((c + 2) / hop))].mean()) < base * 0.5]
+        # ⚠️ 这里原来写的是 `mid_piece`，而形参叫 `min_piece` —— 只要真的进入
+        #    「长段要切」的分支就 NameError，被 run() 里的 except 吞掉，
+        #    等于音频补切从未生效（v1.9.65 修）。
+        keep = [t0] + [c for c in cuts if min_piece <= c - t0 and t1 - c >= min_piece] + [t1]
         keep = sorted(set(round(x, 1) for x in keep))
         for i in range(len(keep) - 1):
             piece = dict(s)
@@ -887,9 +1033,13 @@ def audio_split(songs, levels, step, min_gap=6.0, max_ratio=1.6, min_piece=70):
                          conf=round(min(0.55, float(s.get("conf") or 0.55)), 2))
             out.append(piece)
             n_cut += 1
-    if n_cut > len(songs):
+    # ⚠️ 这里原来写的是 `if n_cut > len(songs)`：n_cut 只数「被切段的片数」，
+    #    一个长段切成 2 片才 +2，而段数通常 9~24 —— 条件几乎永不成立，
+    #    于是切点算出来了也不替换，整条音频补切等于没跑（v1.9.65 修）。
+    n_split = len(out) - len(songs)
+    if n_split > 0:
         songs[:] = sorted(out, key=lambda x: x["t0"])
-    return n_cut
+    return n_split
 
 
 _RAPID = {"obj": None, "tried": False}
@@ -1327,20 +1477,32 @@ def run_plugin(path, python_cmd, bvid, cid, recognize=False, timeout=3600, on_ph
         cmd += ["--recognize", "--separate-vocals"]
     if on_phase:
         on_phase("外部插件：拉音频 + 定位" + ("（含识别）" if recognize else ""))
-    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(path)),
+    # ⚠️ 必须给子进程强制 UTF-8：插件的 Logger 用 `print(line)` 打日志，
+    #    而它开头就会打印视频标题（`BV %s cid=%s dur=%.0fs title=%s`）。
+    #    本机（中文 Windows，用户从资源管理器启动）子进程 stdout 是 GBK，
+    #    标题里只要有一个 ⭐/emoji 就 UnicodeEncodeError: 'gbk' codec can't encode
+    #    character '\u2b50'，整次识别在**第 0.5 秒**中止，只留一个 fatal JSON。
+    #    PYTHONUTF8 让 stdout/stderr 一律 UTF-8；errors=replace 保证真有怪字符也不炸。
+    child_env = dict(os.environ)
+    child_env["PYTHONUTF8"] = "1"
+    child_env["PYTHONIOENCODING"] = "utf-8:replace"
+    t_start = time.time()
+    r = subprocess.run(cmd, cwd=os.path.dirname(os.path.abspath(path)), env=child_env,
                        capture_output=True, timeout=timeout,
                        creationflags=NO_WINDOW, stdin=subprocess.DEVNULL)
     js = None
-    for p in (out,):
+    # ⚠️ 只认**本次跑出来的**结果：插件失败时会备份旧 JSON 而不覆写（.prev），
+    #    如果这里只判断「文件存在」，就会把上一次的成功结果当成本次成功
+    #    （实测：失败退 2 的那次被读成 48 首、elapsed 还是上一轮的 205.3s）。
+    if os.path.exists(out) and os.path.getmtime(out) >= t_start - 1:
         try:
-            with open(p, encoding="utf-8") as f:
+            with open(out, encoding="utf-8") as f:
                 js = json.load(f)
-            break
         except (OSError, ValueError):
             js = None
     if js is None:
         tail = (r.stderr or b"")[-400:].decode("utf-8", "replace")
-        raise RuntimeError("插件没产出 JSON（退出码 %s）：%s" % (r.returncode, tail.strip()[:200]))
+        raise RuntimeError("插件没产出新结果（退出码 %s）：%s" % (r.returncode, tail.strip()[:200]))
     if js.get("fatal"):
         raise RuntimeError("插件失败：%s" % str(js["fatal"])[:200])
     songs = []
@@ -1454,7 +1616,7 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
 
     box = None
     if region and region in REGIONS:
-        # 调试/兜底：用老区域，跳过探针
+        # 调试：强制用老区域，跳过探针（只给命令行/测试用，界面上走不到）
         box = dict(FALLBACK_BOX)
         box["blanks"], box["src"], box["texts"] = [], "region:" + region, []
     if box is None:
@@ -1464,7 +1626,13 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         except Exception:
             box = None
         if box is None:
-            box = dict(FALLBACK_BOX)
+            # 以前这里退回 FALLBACK_BOX（左上角），等于「随手读点字当歌名」：
+            # 没有歌名条的场次会切出一堆假段落、歌名全是水印/聊天/歌词。
+            # 宁可当场说清，也不要让用户等十几分钟拿到错答案。
+            raise NoTitleBar(
+                "这一场找不到「歌名条」：内置 OCR 只读画面上「正在播放」的那一行字，"
+                "这场画面里没有（只有聊天/歌词/水印），或探针取帧失败。"
+                "把「歌名识别来源」换成「插件」再试，或改用分段面板手动标注。")
 
     say("抽帧 + 音频（顺序解码）", 0.10 if not pre_songs else 0.50)
     base_p = 0.10 if not pre_songs else 0.50
@@ -1492,11 +1660,15 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
             sens=1.05 if deep else 1.15)
     say("音频校验（有没有人在唱）", 0.80)
     levels = []
+    cut_stats = {}
     if not pre_songs:
         try:
             levels = audio_levels(pcm, step)
             audio_check(songs, levels, step)
-            audio_split(songs, levels, step)
+            prof = audio_profile(pcm)
+            audio_split(songs, levels, step, prof=prof)
+            # 切点校验放在切分**之后**：切分新增的断点有静音本身作证，不必再投票
+            cut_stats = audio_cut_check(songs, prof)
         except Exception:
             pass
     say("识别歌名（本地 OCR）", 0.84)
@@ -1525,6 +1697,7 @@ def run(bvid, cid, step=5.0, region="", dur=0, progress=None, deep=False,
         "voiced": sum(1 for s in songs if (s.get("audio") is not None
                                           and float(s.get("audio") or 0) < 0.5)),
         "hasAudio": bool(levels) or bool(pre_songs),
+        "audioCuts": cut_stats,
         "ocr": bool(_RAPID.get("obj")),
         "songs": songs,
         "elapsed": round(time.time() - t_start, 1),
